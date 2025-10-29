@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Aether Drift — a single‑file vibes glider</title>
+<style>
+  :root {
+    color-scheme: dark;
+  }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: radial-gradient(120vmax 120vmax at 50% 120%, #0a0f1d 0%, #060913 50%, #03060c 100%);
+    overflow: hidden;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+  }
+  #ui {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    color: rgba(255,255,255,0.8);
+    text-shadow: 0 0 6px rgba(50,160,255,0.25);
+  }
+  .topbar {
+    display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+    font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase;
+  }
+  .chip { padding: 4px 10px; border-radius: 999px; background: rgba(255,255,255,0.06); backdrop-filter: blur(6px); }
+  .hint { opacity: .7; }
+  .flow { width: 28vw; max-width: 320px; height: 8px; border-radius: 999px; background: rgba(255,255,255,0.06); overflow: hidden; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.04); }
+  .flow > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #a78bfa, #f472b6); filter: drop-shadow(0 0 8px rgba(120,180,255,0.35)); transition: width .2s ease-out; }
+  .center { justify-self: center; align-self: center; opacity: .25; font-size: 12px; }
+  .bottombar { display:flex; align-items:center; justify-content: space-between; gap: 12px; padding: 10px 16px; font-size: 12px; }
+  .kbd { padding: 2px 6px; border-radius: 6px; background: rgba(255,255,255,0.08); box-shadow: inset 0 -1px 0 rgba(255,255,255,0.15); margin: 0 2px; }
+  /* Virtual joystick for touch */
+  #stickWrap { position: fixed; left: 16px; bottom: 16px; width: 140px; height: 140px; border-radius: 50%; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); display: none; }
+  #stick { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 64px; height: 64px; border-radius: 50%; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.18); }
+  @media (hover: none) and (pointer: coarse) { #stickWrap { display: block; } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <div class="topbar">
+    <span class="chip">Aether Drift</span>
+    <span class="hint">WASD / Arrows to glide • Hold <span class="kbd">Shift</span> to pulse • <span class="kbd">P</span> pause • <span class="kbd">M</span> audio • <span class="kbd">R</span> reset</span>
+    <div class="flow" aria-label="flow meter"><i id="flowBar"></i></div>
+  </div>
+  <div class="center" id="centerHint">No score — just vibes. Thread the glowing nodes to build flow.</div>
+  <div class="bottombar">
+    <div>FPS: <span id="fps">…</span></div>
+    <div>Nodes: <span id="nodeCount">…</span></div>
+  </div>
+</div>
+<div id="stickWrap"><div id="stick"></div></div>
+<script>
+(() => {
+  const DPR = Math.min(devicePixelRatio || 1, 2);
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const ui = {
+    fps: document.getElementById('fps'),
+    nodeCount: document.getElementById('nodeCount'),
+    flowBar: document.getElementById('flowBar'),
+    centerHint: document.getElementById('centerHint')
+  };
+
+  let W=0, H=0; let tPrev = performance.now();
+  let paused = false;
+  function resize(){
+    W = canvas.width = innerWidth * DPR;
+    H = canvas.height = innerHeight * DPR;
+    canvas.style.width = innerWidth + 'px';
+    canvas.style.height = innerHeight + 'px';
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.scale(DPR, DPR);
+  }
+  addEventListener('resize', resize); resize();
+
+  // --- Input ---
+  const keys = new Set();
+  addEventListener('keydown', (e)=>{ if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Space','Shift','KeyW','KeyA','KeyS','KeyD','KeyM','KeyP','KeyR'].includes(e.code)) e.preventDefault();
+    if(e.code==='KeyP') { paused=!paused; return; }
+    if(e.code==='KeyR') { resetWorld(); return; }
+    if(e.code==='KeyM') { toggleAudio(); return; }
+    keys.add(e.code); ui.centerHint.style.opacity = 0; });
+  addEventListener('keyup', (e)=> keys.delete(e.code));
+
+  // Virtual joystick
+  const stickWrap = document.getElementById('stickWrap');
+  const stick = document.getElementById('stick');
+  let touchVec = {x:0,y:0,active:false};
+  function clamp(v,min,max){ return v<min?min:v>max?max:v; }
+  function onTouch(e){
+    const rect = stickWrap.getBoundingClientRect();
+    const t = e.touches[0];
+    if(!t){ touchVec.active=false; stick.style.left='50%'; stick.style.top='50%'; return; }
+    const x = t.clientX - rect.left - rect.width/2;
+    const y = t.clientY - rect.top - rect.height/2;
+    const r = rect.width/2 - 8;
+    const mag = Math.hypot(x,y) || 1;
+    const nx = clamp(x/mag,-1,1), ny = clamp(y/mag,-1,1);
+    const d = Math.min(mag, r);
+    stick.style.left = (50 + nx* (d/r) *50) + '%';
+    stick.style.top  = (50 + ny* (d/r) *50) + '%';
+    touchVec = {x:nx, y:ny, active:true};
+    ui.centerHint.style.opacity = 0;
+  }
+  stickWrap.addEventListener('touchstart', onTouch, {passive:false});
+  stickWrap.addEventListener('touchmove', onTouch, {passive:false});
+  stickWrap.addEventListener('touchend', ()=>{ touchVec.active=false; stick.style.left='50%'; stick.style.top='50%'; });
+
+  // --- World ---
+  const world = {
+    cam:{x:0,y:0},
+    nodes:[],
+    particles:[],
+    seed: Math.random()*1e9|0,
+  };
+  const player = {
+    x:0,y:0, vx:0,vy:0, angle:0,
+    maxSpeed: 260,
+    accel: 540,
+    damping: 0.995,
+    pulse: 0, // 0..1 when holding Shift
+    flow: 0,  // 0..1 based on proximity to nodes
+  };
+
+  function rng(){ // LCG for reproducible node placement per band
+    world.seed = (1664525 * world.seed + 1013904223) >>> 0;
+    return world.seed/0xFFFFFFFF;
+  }
+
+  const NODE_RADIUS = 28; // visual
+  const NODE_FIELD = 120; // attraction / flow influence radius
+  const SPAWN_AHEAD = 1800; // how far ahead of camera to spawn nodes
+  const SPAWN_DENSITY = 0.00035; // nodes per px^2 in the spawn band
+
+  function resetWorld(){
+    world.nodes.length = 0;
+    world.particles.length = 0;
+    player.x = player.y = player.vx = player.vy = player.angle = 0;
+    player.pulse = 0; player.flow = 0;
+    world.cam.x = world.cam.y = 0;
+    world.seed = Math.random()*1e9|0;
+  }
+  resetWorld();
+
+  function spawnNodes(){
+    // Spawn in a rectangular band ahead of the camera based on player heading (or +Y by default)
+    const cx = world.cam.x, cy = world.cam.y;
+    const pad = 200;
+    const left = cx - innerWidth/2 - pad;
+    const right= cx + innerWidth/2 + pad;
+    const top  = cy - innerHeight/2 - pad;
+    const bottom = cy + innerHeight/2 + SPAWN_AHEAD;
+
+    // Count existing nodes in band
+    let countInBand = 0;
+    for(const n of world.nodes){ if(n.x>left && n.x<right && n.y>top && n.y<bottom) countInBand++; }
+    const area = (right-left) * (bottom-top);
+    const target = area * SPAWN_DENSITY;
+    const toAdd = Math.max(0, Math.floor(target - countInBand));
+    for(let i=0;i<toAdd;i++){
+      const x = left + rng()*(right-left);
+      const y = cy + innerHeight/2 + rng()*SPAWN_AHEAD;
+      const phase = rng()*Math.PI*2;
+      world.nodes.push({x,y,phase,hit:0});
+    }
+  }
+
+  function update(dt){
+    if(paused){ return; }
+
+    // Input vector
+    let ix=0, iy=0;
+    if(keys.has('KeyW')||keys.has('ArrowUp')) iy -= 1;
+    if(keys.has('KeyS')||keys.has('ArrowDown')) iy += 1;
+    if(keys.has('KeyA')||keys.has('ArrowLeft')) ix -= 1;
+    if(keys.has('KeyD')||keys.has('ArrowRight')) ix += 1;
+    if(touchVec.active){ ix += touchVec.x; iy += touchVec.y; }
+    const len = Math.hypot(ix,iy) || 1; ix/=len; iy/=len;
+
+    const pulsing = keys.has('ShiftLeft') || keys.has('ShiftRight');
+    player.pulse += ((pulsing?1:0) - player.pulse) * Math.min(1, dt*6);
+
+    const accel = player.accel * (1 + player.pulse*0.8 + player.flow*0.6);
+
+    player.vx += ix * accel * dt;
+    player.vy += iy * accel * dt;
+
+    // damping
+    const damping = Math.pow(player.damping, dt*60);
+    player.vx *= damping; player.vy *= damping;
+
+    // clamp speed
+    const speed = Math.hypot(player.vx, player.vy);
+    const maxS = player.maxSpeed * (1 + player.flow*0.4 + player.pulse*0.2);
+    if(speed > maxS){ const s = maxS/speed; player.vx*=s; player.vy*=s; }
+
+    player.x += player.vx * dt; player.y += player.vy * dt;
+    player.angle = Math.atan2(player.vy, player.vx);
+
+    // Camera follows with slight lag
+    world.cam.x += (player.x - world.cam.x) * (1 - Math.pow(0.001, dt*60));
+    world.cam.y += (player.y - world.cam.y) * (1 - Math.pow(0.001, dt*60));
+
+    // Flow: based on nearest node distance
+    let nearestD = Infinity; let nearest=null;
+    for(const n of world.nodes){
+      const dx = n.x - player.x; const dy = n.y - player.y;
+      const d = Math.hypot(dx,dy);
+      if(d < nearestD){ nearestD = d; nearest = n; }
+      // If inside, emit particles and mark hit for brief brightening
+      if(d < NODE_RADIUS){
+        n.hit = 1.0;
+        emitBurst(player.x, player.y, 10);
+      }
+    }
+    const targetFlow = nearestD < NODE_FIELD ? (1 - nearestD/NODE_FIELD) : 0;
+    player.flow += (targetFlow - player.flow) * Math.min(1, dt*4);
+
+    // Update nodes (wobble + hit fade) and cull behind camera
+    const topCull = world.cam.y - innerHeight*0.75;
+    for(let i=world.nodes.length-1;i>=0;i--){
+      const n = world.nodes[i];
+      n.phase += dt*0.8;
+      n.hit *= Math.pow(0.1, dt); // quick fade
+      if(n.y < topCull){ world.nodes.splice(i,1); }
+    }
+
+    // Particles
+    for(let i=world.particles.length-1;i>=0;i--){
+      const p = world.particles[i];
+      p.life -= dt; if(p.life<=0){ world.particles.splice(i,1); continue; }
+      p.x += p.vx*dt; p.y += p.vy*dt; p.vx*=0.98; p.vy*=0.98;
+    }
+
+    // Trail particle (rate depends on flow)
+    trailTimer -= dt;
+    const interval = 0.016 * (1 - Math.min(0.85, player.flow*0.7));
+    if(trailTimer <= 0){
+      trailTimer += interval;
+      emitParticle(player.x, player.y, 0, 0, 0.7 + player.flow*0.6, 0.9);
+    }
+
+    spawnNodes();
+
+    // UI
+    ui.flowBar.style.width = (player.flow*100).toFixed(1) + '%';
+    ui.nodeCount.textContent = String(world.nodes.length);
+  }
+
+  // --- Particles ---
+  function emitParticle(x,y,vx,vy,life,alpha){
+    world.particles.push({x,y,vx,vy,life,alpha});
+  }
+  function emitBurst(x,y,n){
+    for(let i=0;i<n;i++){
+      const a = Math.random()*Math.PI*2; const s = 50+Math.random()*120;
+      emitParticle(x,y, Math.cos(a)*s, Math.sin(a)*s, 0.6+Math.random()*0.6, 1);
+    }
+  }
+  let trailTimer = 0;
+
+  // --- Render ---
+  function render(dt){
+    // Subtle animated background tint based on flow
+    const g = ctx.createLinearGradient(0,0,0,innerHeight);
+    const hue = 210 + player.flow*60; // 210→270
+    const c1 = `hsla(${hue},60%,10%,1)`;
+    const c2 = `hsla(${(hue+40)%360},50%,6%,1)`;
+    g.addColorStop(0, c1); g.addColorStop(1, c2);
+    ctx.fillStyle = g; ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    // Glow composite for nodes/particles
+    ctx.save();
+    ctx.translate(innerWidth/2 - (world.cam.x%1), innerHeight/2 - (world.cam.y%1));
+
+    // Draw nodes (two passes: soft glow then core)
+    for(const n of world.nodes){
+      const sx = n.x - world.cam.x; const sy = n.y - world.cam.y;
+      if(sx < -innerWidth || sx > innerWidth || sy < -innerHeight || sy > innerHeight+SPAWN_AHEAD) continue;
+      const wob = Math.sin(n.phase*2.0) * 6;
+      const r = NODE_RADIUS + wob + player.flow*6 + n.hit*10;
+      // soft glow
+      const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r*2.2);
+      grad.addColorStop(0, `hsla(${hue+40},80%,70%,0.22)`);
+      grad.addColorStop(1, 'transparent');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(sx, sy, r*2.2, 0, Math.PI*2); ctx.fill();
+    }
+
+    // Particles
+    ctx.globalCompositeOperation = 'lighter';
+    for(const p of world.particles){
+      const sx = p.x - world.cam.x; const sy = p.y - world.cam.y;
+      const r = 2 + 4*(p.life);
+      ctx.globalAlpha = Math.max(0, p.alpha * p.life * 0.9);
+      const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r*3);
+      grad.addColorStop(0, `hsla(${hue+20},90%,70%,0.6)`);
+      grad.addColorStop(1, 'transparent');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(sx, sy, r*2.5, 0, Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+
+    // Nodes core
+    for(const n of world.nodes){
+      const sx = n.x - world.cam.x; const sy = n.y - world.cam.y;
+      if(sx < -innerWidth || sx > innerWidth || sy < -innerHeight || sy > innerHeight+SPAWN_AHEAD) continue;
+      const wob = Math.sin(n.phase*2.0) * 6;
+      const r = NODE_RADIUS + wob + player.flow*4 + n.hit*6;
+      const grad2 = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
+      grad2.addColorStop(0, `hsla(${hue},100%,85%,0.95)`);
+      grad2.addColorStop(0.6, `hsla(${hue+30},90%,60%,0.6)`);
+      grad2.addColorStop(1, 'hsla(0,0%,100%,0)');
+      ctx.fillStyle = grad2;
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI*2); ctx.fill();
+    }
+
+    // Player ship (triangle) with flow-based bloom
+    const psx = player.x - world.cam.x; const psy = player.y - world.cam.y;
+    ctx.save();
+    ctx.translate(psx, psy); ctx.rotate(player.angle + Math.PI/2);
+
+    // Glow
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.35 + player.flow*0.35;
+    const glowR = 20 + player.flow*40;
+    const g2 = ctx.createRadialGradient(0,0,0,0,0,glowR);
+    g2.addColorStop(0, `hsla(${hue-10},100%,70%,0.8)`);
+    g2.addColorStop(1, 'transparent');
+    ctx.fillStyle = g2; ctx.beginPath(); ctx.arc(0,0,glowR,0,Math.PI*2); ctx.fill();
+
+    // Core ship
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    const s = 12 + player.flow*4;
+    ctx.moveTo(0, -s*1.6);
+    ctx.lineTo(s*0.9, s*1.2);
+    ctx.lineTo(0, s*0.6);
+    ctx.lineTo(-s*0.9, s*1.2);
+    ctx.closePath();
+    ctx.fillStyle = `hsla(${hue},80%,70%,0.95)`;
+    ctx.strokeStyle = `hsla(${hue+40},100%,85%,0.85)`;
+    ctx.lineWidth = 2;
+    ctx.fill(); ctx.stroke();
+
+    // trailing fin
+    ctx.beginPath(); ctx.moveTo(0, s*0.6); ctx.lineTo(0, s*2.0); ctx.strokeStyle = `hsla(${hue+20},100%,75%,0.5)`; ctx.lineWidth=1.5; ctx.stroke();
+    ctx.restore();
+
+    ctx.restore();
+
+    // Subtle scanlines overlay
+    const scan = ctx.createLinearGradient(0,0,0,innerHeight);
+    scan.addColorStop(0,'rgba(255,255,255,0.03)');
+    scan.addColorStop(0.5,'rgba(255,255,255,0.01)');
+    scan.addColorStop(1,'rgba(255,255,255,0.03)');
+    ctx.fillStyle = scan; ctx.globalCompositeOperation='overlay';
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+    ctx.globalCompositeOperation='source-over';
+  }
+
+  // --- Audio (optional, user‑gesture gated) ---
+  let audio = null; let gainNode=null; let padOsc=null; let noiseSrc=null; let audioOn=false;
+  function initAudio(){
+    if(audio) return;
+    audio = new (window.AudioContext||window.webkitAudioContext)();
+    gainNode = audio.createGain(); gainNode.gain.value = 0.0; gainNode.connect(audio.destination);
+    // Gentle two-osc pad
+    padOsc = audio.createOscillator();
+    const padOsc2 = audio.createOscillator();
+    const lfo = audio.createOscillator();
+    const lfoGain = audio.createGain(); lfoGain.gain.value = 15; // vibrato depth in cents
+
+    const detune = audio.createGain(); detune.gain.value = 1;
+    lfo.connect(lfoGain); lfoGain.connect(detune);
+    detune.connect(padOsc.detune);
+    detune.connect(padOsc2.detune);
+
+    padOsc.type='sawtooth'; padOsc.frequency.value = 110; // A2
+    padOsc2.type='triangle'; padOsc2.frequency.value = 220; // A3
+
+    const mix = audio.createGain(); mix.gain.value = 0.15;
+    padOsc.connect(mix); padOsc2.connect(mix);
+
+    const flowFilter = audio.createBiquadFilter(); flowFilter.type='lowpass'; flowFilter.frequency.value = 400;
+    mix.connect(flowFilter); flowFilter.connect(gainNode);
+
+    // Gentle pink-ish noise for space wind
+    const noiseBuf = audio.createBuffer(1, audio.sampleRate*2, audio.sampleRate);
+    const data = noiseBuf.getChannelData(0);
+    let b0=0,b1=0,b2=0,b3=0,b4=0,b5=0,b6=0; // Paul Kellet pink noise
+    for(let i=0;i<data.length;i++){
+      const white = Math.random()*2-1;
+      b0 = 0.99886*b0 + white*0.0555179;
+      b1 = 0.99332*b1 + white*0.0750759;
+      b2 = 0.96900*b2 + white*0.1538520;
+      b3 = 0.86650*b3 + white*0.3104856;
+      b4 = 0.55000*b4 + white*0.5329522;
+      b5 = -0.7616*b5 - white*0.0168980;
+      data[i] = (b0+b1+b2+b3+b4+b5+b6*0.5362)*0.11;
+      b6 = white*0.115926;
+    }
+    noiseSrc = audio.createBufferSource(); noiseSrc.buffer = noiseBuf; noiseSrc.loop = true;
+    const noiseGain = audio.createGain(); noiseGain.gain.value = 0.02;
+    noiseSrc.connect(noiseGain); noiseGain.connect(gainNode);
+
+    lfo.type='sine'; lfo.frequency.value = 0.08; lfo.start();
+    padOsc.start(); padOsc2.start(); noiseSrc.start();
+
+    // Expose a mod function so we can react to flow
+    initAudio.update = () => {
+      if(!audio) return;
+      const targetGain = 0.05 + player.flow*0.15;
+      gainNode.gain.linearRampToValueAtTime(targetGain, audio.currentTime + 0.1);
+      const base = 280 + player.flow*520;
+      flowFilter.frequency.linearRampToValueAtTime(base, audio.currentTime + 0.1);
+      // Detune with pulse
+      detune.gain.value = 1 + player.pulse*6;
+    };
+  }
+  function toggleAudio(){
+    if(!audio){ initAudio(); audioOn=true; }
+    else { audioOn = !audioOn; }
+    if(audio){ if(audioOn) audio.resume(); else audio.suspend(); }
+  }
+  addEventListener('pointerdown', ()=>{ ui.centerHint.style.opacity = 0; if(!audioOn){ toggleAudio(); }});
+
+  // --- Main loop ---
+  let fpsAcc=0, fpsCount=0, fpsDisp=0;
+  function frame(t){
+    const dt = Math.min(0.033, (t - tPrev)/1000);
+    tPrev = t;
+    if(!paused){ update(dt); initAudio.update && initAudio.update(); }
+    render(dt);
+
+    fpsAcc += 1/dt; fpsCount++;
+    if(fpsCount>=12){ fpsDisp = (fpsAcc/fpsCount)|0; fpsAcc=0; fpsCount=0; ui.fps.textContent = String(fpsDisp); }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
